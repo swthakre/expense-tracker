@@ -1,0 +1,194 @@
+"""Utility functions for handling CSV uploads in the Streamlit expense tracker.
+
+The module provides a small, beginner‑friendly API that the Streamlit pages can
+use to:
+
+1. Load a CSV file uploaded via ``st.file_uploader``.
+2. Validate that the file is not empty.
+3. Validate that the CSV can be parsed by ``pandas``.
+4. Ensure the required columns are present.
+5. Normalise the column names to a canonical set:
+   ``Date, Description, Category, Amount``.
+6. Perform a light clean‑up (e.g., strip whitespace, convert data types).
+
+Only the functionality needed for the expense tracker is implemented – the
+functions are deliberately small and well documented so that newcomers can read
+and understand the code without being overwhelmed by advanced patterns.
+"""
+
+from __future__ import annotations
+
+import io
+from typing import List
+
+import pandas as pd
+
+# The canonical column names expected by the rest of the application.
+# The canonical column names expected by the rest of the application.  The
+# public API of this module returns **lower‑case** column names because the UI
+# layer (dashboard, reports, etc.) accesses them in that form.  Internally we
+# work with the title‑cased versions to make validation and standardisation
+# easier, then rename them just before returning the final DataFrame.
+REQUIRED_COLUMNS = ["Date", "Description", "Category", "Amount"]
+
+
+def _read_bytes(file_bytes: bytes) -> pd.DataFrame:
+    """Read CSV data from a ``bytes`` object.
+
+    Parameters
+    ----------
+    file_bytes:
+        The raw bytes received from ``st.file_uploader``.
+
+    Returns
+    -------
+    pandas.DataFrame
+        The parsed CSV data.
+    """
+    # ``io.StringIO`` expects a string, so we decode using UTF‑8 which works for
+    # the majority of CSV files. Errors are replaced to avoid crashes on bad
+    # characters.
+    csv_str = file_bytes.decode("utf-8", errors="replace")
+    return pd.read_csv(io.StringIO(csv_str))
+
+
+def _validate_not_empty(df: pd.DataFrame) -> None:
+    """Raise ``ValueError`` if the DataFrame has no rows.
+
+    The Streamlit UI will catch this exception and display a friendly error
+    message to the user.
+    """
+    if df.empty:
+        raise ValueError("The uploaded CSV file is empty.")
+
+
+def _validate_columns(df: pd.DataFrame) -> None:
+    """Ensure that all required columns are present.
+
+    The function is tolerant of case and surrounding whitespace – it normalises
+    the column names before checking for the required set.
+    """
+    # Normalise column names for the check.
+    normalised = [c.strip().title() for c in df.columns]
+    missing = [c for c in REQUIRED_COLUMNS if c not in normalised]
+    if missing:
+        raise ValueError(
+            f"Missing required column(s): {', '.join(missing)}. "
+            f"Expected columns: {', '.join(REQUIRED_COLUMNS)}"
+        )
+
+
+def _standardise_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Rename columns to the canonical ``REQUIRED_COLUMNS`` order and normalise case.
+
+    The original implementation renamed columns to the exact canonical spelling
+    (e.g. ``"Date"``) which caused a mismatch with downstream code that expects
+    lower‑case column names (``"date"``, ``"category"``, ``"amount"``).  To keep the
+    public API stable while satisfying the dashboard, we now rename matching
+    columns to the lower‑case version of the required names.  Columns that are
+    not part of the required set are left untouched.
+    """
+    rename_map = {}
+    for col in df.columns:
+        stripped = col.strip().title()
+        if stripped in REQUIRED_COLUMNS:
+            # Map to lower‑case canonical name expected by downstream code.
+            rename_map[col] = stripped.lower()
+    df = df.rename(columns=rename_map)
+    # Re‑order columns to match the required order for downstream code.
+    ordered = [c.lower() for c in REQUIRED_COLUMNS if c.lower() in df.columns]
+    other_cols = [c for c in df.columns if c not in ordered]
+    return df[ordered + other_cols]
+
+
+def _clean_data(df: pd.DataFrame) -> pd.DataFrame:
+    """Perform lightweight cleaning of the expense data.
+
+    * Strip whitespace from string columns.
+    * Convert ``Date``/``date`` to ``datetime`` (errors are coerced to ``NaT``).
+    * Convert ``Amount``/``amount`` to ``float`` – commas are removed first.
+    """
+    # Clean string columns – work with both title‑case and lower‑case names.
+    for col in ["Description", "Category", "description", "category"]:
+        if col in df.columns:
+            df[col] = df[col].astype(str).str.strip()
+
+    # Normalise the date column.
+    if "Date" in df.columns:
+        df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
+    if "date" in df.columns:
+        df["date"] = pd.to_datetime(df["date"], errors="coerce")
+
+    # Normalise the amount column – remove commas and stray characters.
+    for amt_col in ["Amount", "amount"]:
+        if amt_col in df.columns:
+            df[amt_col] = (
+                df[amt_col]
+                .astype(str)
+                .str.replace(",", "", regex=False)
+                .str.replace(r"[^0-9.-]", "", regex=True)
+            )
+            df[amt_col] = pd.to_numeric(df[amt_col], errors="coerce")
+
+    return df
+
+
+def process_uploaded_csv(file_bytes: bytes) -> pd.DataFrame:
+    """Full processing pipeline for an uploaded CSV file.
+
+    This is the single public entry point used by the Streamlit UI. It wraps the
+    internal helper functions and returns a cleaned ``DataFrame`` ready for
+    further analysis.
+
+    Parameters
+    ----------
+    file_bytes:
+        Raw bytes from ``st.file_uploader``.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Cleaned and validated expense data.
+    """
+    # Step 1 – read the CSV.
+    df = _read_bytes(file_bytes)
+
+    # Step 2 – basic validation.
+    _validate_not_empty(df)
+    _validate_columns(df)
+
+    # Step 3 – normalise column names and order.
+    df = _standardise_columns(df)
+
+    # Step 4 – clean the data.
+    df = _clean_data(df)
+
+    # Step 5 – generate a ``Category`` column if it does not exist.
+    if "Category" not in df.columns and "category" not in df.columns:
+        from utils.categorizer import categorize
+        df["Category"] = df["Description"].apply(lambda x: categorize(str(x)))
+
+    # Step 6 – expose lower‑case column names and reset index for UI.
+    df = df.rename(columns={"Date": "date", "Description": "description", "Category": "category", "Amount": "amount"})
+    final_order = ["date", "description", "category", "amount"]
+    df = df.reindex(columns=final_order)
+    df = df.reset_index(drop=True)
+
+    return df
+
+
+def get_missing_columns(df: pd.DataFrame) -> List[str]:
+    """Utility used by tests to check column validation.
+
+    Returns a list of required columns that are not present in ``df`` after
+    normalisation.
+    """
+    normalised = [c.strip().title() for c in df.columns]
+    return [c for c in REQUIRED_COLUMNS if c not in normalised]
+
+
+__all__ = [
+    "process_uploaded_csv",
+    "get_missing_columns",
+    "REQUIRED_COLUMNS",
+]
