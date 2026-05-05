@@ -1,0 +1,19 @@
+# Virtual environment
+venv/
+
+# Python cache and compiled files
+__pycache__/
+*.pyc
+
+# Backup files
+*.bkp
+
+# Streamlit folder
+.streamlit/
+
+# VSCode settings
+.vscode/
+
+# Generated reports and temporary files
+reports/
+*.tmp
